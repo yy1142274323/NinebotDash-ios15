@@ -1,0 +1,72 @@
+name: build-ios15
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout scaffold
+        uses: actions/checkout@v4
+
+      - name: 组装源码（上游 + iOS15 补丁）
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/zyfzsi/NinebotDash.git src
+          tar xzf ios15-patch.tar.gz -C src
+          ls -l src/iOSApp/LegacySupport.swift
+          cd src
+          python3 Tools/generate_xcodeproj.py
+          echo "deployment-target-15.0 count: $(grep -c 'IPHONEOS_DEPLOYMENT_TARGET = 15.0' NinebotDash.xcodeproj/project.pbxproj)"
+
+      - name: 编译（Release / arm64 / 未签名 / iOS 15）
+        run: |
+          set -o pipefail
+          cd src
+          xcodebuild \
+            -project NinebotDash.xcodeproj \
+            -scheme NinebotDash \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee xcodebuild.log || {
+              echo "===== BUILD ERRORS ====="
+              grep -E "error:|BUILD FAILED" xcodebuild.log | sort -u | head -n 40
+              exit 1
+            }
+
+      - name: 打包 IPA
+        run: |
+          set -e
+          cd src
+          V=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" iOSApp/Info.plist)
+          B=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" iOSApp/Info.plist)
+          N="NinebotDash-${V}-build${B}-ios15-unsigned.ipa"
+          mkdir -p Payload dist
+          cp -R build/Build/Products/Release-iphoneos/NinebotDash.app Payload/
+          zip -qry "dist/$N" Payload
+          echo "MinimumOSVersion = $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/NinebotDash.app/Info.plist)"
+          echo "IPA_PATH=dist/$N" >> "$GITHUB_ENV"
+          echo "IPA_NAME=$N" >> "$GITHUB_ENV"
+
+      - name: 发布 Release（公开直链）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cd src
+          TAG="ios15"
+          gh release delete "$TAG" --yes --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          gh release create "$TAG" "$IPA_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "NinebotDash iOS 15 未签名 IPA" \
+            --notes "上游源码 + iOS15 兼容补丁（IPHONEOS_DEPLOYMENT_TARGET=15.0）自动构建。安装：TrollStore 直接装；或 Sideloadly / AltStore 自签（7 天重签）。"
+          echo "DOWNLOAD: https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$IPA_NAME"
